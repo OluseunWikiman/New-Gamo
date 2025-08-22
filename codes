@@ -1,0 +1,89 @@
+Algorithm 1: GAMO++ Training Procedure
+Inputs:
+    D_train = {(x_i, y_i)}: training set with K classes (imbalanced)
+    D_val   = {(x_j, y_j)}: validation set
+    G(·,·): generator with params θ_G
+    D(·,·): discriminator with params θ_D
+    C(·):   classifier with params θ_C
+    p_z: noise prior (e.g., N(0, I)), dim = d_z
+    q(y): class-conditional sampling prior (imbalance-aware), e.g. q(y) ∝ 1/freq(y)^α
+    λ > 0: classification loss weight (e.g., 1.0)
+    β ≥ 0: diversity regularization weight (e.g., 0.1)
+    γ ≥ 0: gradient penalty weight for WGAN-GP (optional; e.g., 10)
+    ρ ∈ (0,1): EMA decay for G (optional; e.g., 0.999)
+    T: temperature for label/prior smoothing (optional)
+    b: batch size; n_D, n_G: discriminator and generator update ratios (e.g., 5/1 for WGAN-GP)
+    η_G, η_D, η_C: learning rates; S: total training steps or epochs
+Outputs:
+    θ_G*, θ_D*, θ_C* (best by validation macro-F1); Inference uses C only
+
+Preprocessing:
+1:  Normalize/standardize continuous features; encode categorical features.
+2:  Compute class frequencies freq(y) on D_train.
+3:  Define imbalance-aware prior q(y) ∝ [freq(y)]^{-α}; choose α ∈ [0, 1] (e.g., α = 0.5).
+4:  Optionally apply label smoothing: y_smooth = (1-ε)·one_hot(y) + ε/K (ε ≈ 0.05).
+
+Initialization:
+5:  Initialize θ_G, θ_D, θ_C (He/Xavier); create EMA copy θ̄_G ← θ_G (optional).
+6:  Choose optimizer (e.g., Adam(β1=0.5, β2=0.999) or AdamW) for each of G, D, C.
+7:  Setup LR schedulers (e.g., cosine decay); define early-stopping on validation macro-F1.
+
+Training Loop:
+8:  for step = 1 to S do
+9:      ## Sample real minibatch
+10:     (x_r, y_r) ← sample_minibatch(D_train, b)          # from true (imbalanced) stream
+11:     ## Sample conditional labels for generation using q(y)
+12:     y_g ← sample_labels(q(y), b)                        # favors minority classes
+13:     z   ← sample_noise(p_z, b)
+14:     x_g ← G(z, y_g)                                     # class-conditional synthesis
+
+15:     ## ----- Discriminator updates (repeat n_D times) -----
+16:     for t = 1 to n_D do
+17:         # Real/fake logits: D returns scalar "realness" given (x, y)
+18:         s_real ← D(x_r, y_r)
+19:         s_fake ← D(stopgrad(x_g), y_g)
+20:         if WGAN-GP:
+21:             ε  ← Uniform(0,1)^b;  x̂ ← ε·x_r + (1-ε)·x_g
+22:             gp ← (||∇_{x̂} D(x̂, y_g)||_2 - 1)^2
+23:             L_D ← -E[s_real] + E[s_fake] + γ·E[gp]
+24:         else:
+25:             # Non-saturating GAN (with label smoothing for stability)
+26:             L_D ← -E[ log σ(s_real) ] - E[ log(1 - σ(s_fake)) ]
+27:         θ_D ← θ_D - η_D · ∇_{θ_D} L_D
+28:     end for
+
+29:     ## ----- Classifier update -----
+30:     p_r ← C(x_r)                                        # softmax probs over K classes
+31:     p_g ← C(stopgrad(x_g))
+32:     # Weighted CE to counter imbalance on real + generated:
+33:     w_k ← class_weight(k) ∝ 1/freq(k)                   # or effective number of samples
+34:     L_C ← CE_w(p_r, y_r; w_k) + CE_w(p_g, y_g; w_k)     # sum of weighted cross-entropies
+35:     θ_C ← θ_C - η_C · ∇_{θ_C} L_C
+
+36:     ## ----- Generator update -----
+37:     s_fake_detach ← D(x_g, y_g)                         # no stopgrad on x_g here
+38:     # Adversarial generator loss (WGAN or non-saturating):
+39:     if WGAN-GP:    L_adv_G ← -E[s_fake_detach]
+40:     else:          L_adv_G ← -E[ log σ(s_fake_detach) ]
+41:     # Classification guidance on synthetic samples:
+42:     p_g_new ← C(x_g)
+43:     L_cls_G ← CE(p_g_new, y_g)
+44:     # Diversity regularization (intra-class spread):
+45:     (z1, z2) ← sample_noise_pairs(p_z, b/2); y_div ← sample_labels(q(y), b/2)
+46:     x1 ← G(z1, y_div); x2 ← G(z2, y_div)
+47:     L_div ← E[ ||x1 - x2||_2^2 ]
+48:     # Full generator loss:
+49:     L_G ← L_adv_G + λ · L_cls_G + β · L_div
+50:     θ_G ← θ_G - η_G · ∇_{θ_G} L_G
+51:     if EMA: θ̄_G ← ρ·θ̄_G + (1-ρ)·θ_G                     # optional EMA for eval
+
+52:     ## ----- Monitoring & validation -----
+53:     if step % ValInterval == 0:
+54:         Evaluate C on D_val: report Acc, Macro-F1, Macro-Recall, per-class F1.
+55:         Optionally visualize t-SNE (real vs generated), confusion matrix.
+56:         Save checkpoint if Macro-F1 improves; apply early-stopping patience P.
+
+57: end for
+
+Inference:
+58: Use classifier C (or distilled version) for real-time IoT IDS. G and D are not required at inference.
